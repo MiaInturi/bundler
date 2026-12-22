@@ -4,7 +4,7 @@ use anyhow::Error;
 use ayaml::{ColumnEncoding, ErrorCode, LineIndex, Location};
 use serde_json::Value;
 
-use crate::source::Target;
+use crate::{Suggestion, source::Target};
 
 #[derive(Debug)]
 pub struct BundleReport {
@@ -58,6 +58,7 @@ pub struct Diagnostic {
     pub pointer: Option<String>,
     pub line: Option<usize>,
     pub column: Option<usize>,
+    pub suggestion: Option<Suggestion>,
 }
 
 impl Diagnostic {
@@ -69,6 +70,7 @@ impl Diagnostic {
             pointer: None,
             line: None,
             column: None,
+            suggestion: None,
         }
     }
 

@@ -1,5 +1,5 @@
 //! Checks that can run on a bundled document without changing its contents.
-use crate::{Diagnostic, Reason, escape, reference, source::Target};
+use crate::{Diagnostic, Reason, escape, reference, source::Target, suggestion::Search};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -8,6 +8,7 @@ struct Checks<'a> {
     origins: &'a HashMap<String, Target>,
     errors: &'a mut Vec<Diagnostic>,
     ids: HashSet<String>,
+    search: Search,
 }
 
 pub(super) fn validate(
@@ -21,6 +22,7 @@ pub(super) fn validate(
         origins,
         errors,
         ids: HashSet::new(),
+        search: Search::default(),
     };
     let version = doc["asyncapi"].as_str().unwrap_or_default();
     let v3 = version.starts_with("3.");
@@ -89,7 +91,7 @@ pub(super) fn validate(
 }
 
 impl Checks<'_> {
-    fn issue(&mut self, reason: Reason, path: &str, raw: Option<&str>) {
+    fn issue(&mut self, reason: Reason, path: &str, raw: Option<&str>) -> &mut Diagnostic {
         let mut prefix = path;
         let mut file = self.root;
         while let Some((parent, _)) = prefix.rsplit_once('/') {
@@ -103,6 +105,7 @@ impl Checks<'_> {
         }
         self.errors
             .push(Diagnostic::new(reason).at(file, path, raw));
+        self.errors.last_mut().unwrap()
     }
 
     fn operation_id(&mut self, op: &Value, path: &str) {
@@ -118,6 +121,29 @@ impl Checks<'_> {
         }
     }
 
+    fn link_issue(
+        &mut self,
+        doc: &Value,
+        reason: Reason,
+        path: &str,
+        raw: Option<&str>,
+        parent: &str,
+    ) {
+        let suggestion = raw
+            .filter(|r| {
+                r.rsplit_once('/')
+                    .is_some_and(|(prefix, _)| prefix == parent)
+            })
+            .and_then(|r| self.search.pointer(doc, r))
+            .filter(|s| {
+                s.reference
+                    .strip_prefix('#')
+                    .and_then(|p| doc.pointer(p))
+                    .is_some_and(Value::is_object)
+            });
+        self.issue(reason, path, raw).suggestion = suggestion;
+    }
+
     fn links(&mut self, doc: &Value, op: &Value, path: &str) {
         let raw = reference(&op["channel"]);
         let channel = raw.and_then(|r| r.strip_prefix('#')).filter(|p| {
@@ -125,7 +151,18 @@ impl Checks<'_> {
                 && doc.pointer(p).is_some_and(Value::is_object)
         });
         if channel.is_none() {
-            self.issue(Reason::InvalidChannelRef, &format!("{path}/channel"), raw);
+            let parent = if raw.is_some_and(|r| r.starts_with("#/components/")) {
+                "#/components/channels"
+            } else {
+                "#/channels"
+            };
+            self.link_issue(
+                doc,
+                Reason::InvalidChannelRef,
+                &format!("{path}/channel"),
+                raw,
+                parent,
+            );
         }
         let Some(messages) = op.get("messages") else {
             return;
@@ -148,10 +185,12 @@ impl Checks<'_> {
                     && doc.pointer(p).is_some_and(Value::is_object)
             });
             if !valid {
-                self.issue(
+                self.link_issue(
+                    doc,
                     Reason::InvalidMessageRef,
                     &format!("{path}/messages/{index}"),
                     raw,
+                    &format!("#{channel}/messages"),
                 );
             }
         }

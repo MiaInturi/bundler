@@ -227,3 +227,170 @@ components:
     assert_eq!(issue.file.as_deref(), Some("models.yaml"));
     assert_eq!(issue.line, Some(3));
 }
+
+fn schema_typo(raw: &str, keys: &[&str]) -> BundleReport {
+    let schemas = keys
+        .iter()
+        .map(|name| (name.to_string(), json!({"type":"string"})))
+        .collect::<serde_json::Map<_, _>>();
+    let doc = json!({
+        "asyncapi":"3.0.0", "info":{"title":"API","version":"1"},
+        "channels":{"events":{"messages":{"created":{"payload":{"$ref":raw}}}}},
+        "components":{"schemas":schemas}
+    });
+    report(&doc.to_string(), &[])
+}
+
+#[test]
+fn distinguishes_lookalikes_and_does_not_change_the_reference() {
+    use asyncapi_bundler::Hint;
+    let raw = "#/components/schemas/СreditLimitInfoDto";
+    let r = schema_typo(raw, &["CreditLimitInfoDto"]);
+    assert!(r.result.is_err());
+    let issue = &r.errors[0];
+    assert_eq!(issue.reason, Reason::MissingPointer);
+    assert_eq!(issue.reference.as_deref(), Some(raw));
+    assert_eq!(issue.file.as_deref(), Some("api.yaml"));
+    let suggestion = issue.suggestion.as_ref().unwrap();
+    assert_eq!(
+        suggestion.reference,
+        "#/components/schemas/CreditLimitInfoDto"
+    );
+    assert_eq!(
+        suggestion.kind,
+        Hint::Lookalike {
+            found: 'С',
+            expected: 'C',
+            position: 1
+        }
+    );
+}
+
+#[test]
+fn detects_a_single_edit_or_case_change() {
+    use asyncapi_bundler::Hint;
+    for (name, kind) in [
+        ("CreditLimtInfoDto", Hint::Typo),
+        ("CreditLimiqInfoDto", Hint::Typo),
+        ("CreditLimitInfoDtoo", Hint::Typo),
+        ("CreditLmiitInfoDto", Hint::Typo),
+        ("CreditLimitInfoDTO", Hint::Case),
+    ] {
+        let r = schema_typo(
+            &format!("#/components/schemas/{name}"),
+            &["CreditLimitInfoDto"],
+        );
+        let s = r.errors[0].suggestion.as_ref().unwrap();
+        assert_eq!(s.reference, "#/components/schemas/CreditLimitInfoDto");
+        assert_eq!(s.kind, kind);
+    }
+}
+
+#[test]
+fn skips_ambiguous_distant_short_and_numbered_names() {
+    for (name, keys) in [
+        ("Order", vec!["Orders", "order"]),
+        ("Order", vec!["order", "Orders"]),
+        ("Order", vec!["Other"]),
+        ("Cat", vec!["Car"]),
+        ("OrderV2", vec!["OrderV1"]),
+        ("Order", vec!["Order2"]),
+    ] {
+        let r = schema_typo(&format!("#/components/schemas/{name}"), &keys);
+        assert!(r.result.is_err());
+        assert!(r.errors[0].suggestion.is_none(), "{name}");
+    }
+    let r = schema_typo("#/components/schemas/Order", &["Order", "order"]);
+    assert!(r.result.is_ok() && r.errors.is_empty());
+}
+
+#[test]
+fn suggests_in_the_referenced_file_and_escapes_pointer_tokens() {
+    let root = "asyncapi: 2.6.0\nchannels: {$ref: channels/events.yaml}";
+    let files = [
+        (
+            "channels/events.yaml",
+            "publish:\n  message:\n    payload: {$ref: '../types.yaml#/schemas/A~1B~0%23Usre'}",
+        ),
+        ("types.yaml", "schemas: {'A/B~#User': {type: string}}"),
+    ];
+    let r = report(root, &files);
+    let issue = &r.errors[0];
+    assert_eq!(issue.file.as_deref(), Some("channels/events.yaml"));
+    assert_eq!(
+        issue.suggestion.as_ref().unwrap().reference,
+        "../types.yaml#/schemas/A~1B~0%23User"
+    );
+}
+
+#[test]
+fn v3_link_hints_stay_in_the_operation_channel() {
+    let doc = r#"asyncapi: 3.0.0
+info: {title: API, version: "1"}
+channels:
+  orders:
+    messages: {Created: {}}
+  other:
+    messages: {Creased: {}}
+operations:
+  receive:
+    action: receive
+    channel: {$ref: '#/channels/orders'}
+    messages:
+      - {$ref: '#/channels/orders/messages/Creatd'}
+      - {$ref: '#/channels/other/messages/Creasd'}
+  send:
+    action: send
+    channel: {$ref: '#/channels/ordres'}
+"#;
+    let r = report(doc, &[]);
+    let bundled = r.result.unwrap();
+    assert_eq!(
+        bundled["operations"]["send"]["channel"]["$ref"],
+        "#/channels/ordres"
+    );
+    assert_eq!(r.errors.len(), 3);
+    assert_eq!(
+        r.errors[0].suggestion.as_ref().unwrap().reference,
+        "#/channels/orders/messages/Created"
+    );
+    assert!(r.errors[1].suggestion.is_none());
+    assert_eq!(
+        r.errors[2].suggestion.as_ref().unwrap().reference,
+        "#/channels/orders"
+    );
+}
+
+#[test]
+fn file_hints_preserve_relative_paths_and_fragments() {
+    use asyncapi_bundler::suggest_file;
+    assert!(suggest_file("api.yaml", "Cats.yaml", ["Cat.yaml"].into_iter()).is_none());
+    let paths = [
+        "data/Order.yaml",
+        "data/Other.json",
+        "elsewhere/Orders.yaml",
+    ];
+    let result = suggest_file(
+        "docs/api.yaml",
+        "../data/Odrer.yaml#/Event",
+        paths.into_iter(),
+    )
+    .unwrap();
+    assert_eq!(result.reference, "../data/Order.yaml#/Event");
+    for raw in [
+        "../../data/Odrer.yaml",
+        "https://host/data/Odrer.yaml",
+        "../else/Odrer.yaml",
+        "../data/Odrer.json",
+    ] {
+        assert!(suggest_file("docs/api.yaml", raw, paths.into_iter()).is_none());
+    }
+    assert!(
+        suggest_file(
+            "api.yaml",
+            "Event.yaml",
+            ["Events.yaml", "Evant.yaml"].into_iter()
+        )
+        .is_none()
+    );
+}

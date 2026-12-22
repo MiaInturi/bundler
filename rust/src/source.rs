@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{Reason, diagnostics::Failure};
+use crate::{Diagnostic, Reason, Suggestion, diagnostics::Failure, suggestion::Search};
 use anyhow::{Context, Result, ensure};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
@@ -88,6 +88,12 @@ impl<F: FnMut(&str) -> Result<Option<Vec<u8>>>> Sources<F> {
             files: HashMap::new(),
             raw: diagnostics.then(HashMap::new),
         }
+    }
+
+    pub fn suggest_pointer(&self, issue: &Diagnostic) -> Option<Suggestion> {
+        let raw = issue.reference.as_deref()?;
+        let target = Target::resolve(issue.file.as_deref()?, raw).ok()?;
+        Search::default().pointer(self.files.get(&target.file)?, raw)
     }
 
     pub fn lookup(&mut self, target: &Target) -> Result<Option<&Value>> {

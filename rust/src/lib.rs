@@ -3,11 +3,13 @@ mod diagnostics;
 mod links;
 mod order;
 mod source;
+mod suggestion;
 mod validation;
 mod yaml;
 
 use diagnostics::Failure;
 pub use diagnostics::{BundleReport, Diagnostic, Reason};
+pub use suggestion::{Hint, Suggestion, suggest_file};
 
 use anyhow::{Result, ensure};
 use indexmap::IndexMap;
@@ -53,7 +55,12 @@ fn run(
             Ok(doc) => validation::validate(doc, root, &state.origins, &mut state.errors),
             Err(error) => {
                 state.errors.clear();
-                state.errors.extend(Failure::diagnostic(error, root));
+                if let Some(mut issue) = Failure::diagnostic(error, root) {
+                    if issue.reason == Reason::MissingPointer {
+                        issue.suggestion = state.sources.suggest_pointer(&issue);
+                    }
+                    state.errors.push(issue);
+                }
             }
         }
         diagnostics::locate(&mut state.errors, raw, &state.origins);

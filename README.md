@@ -55,6 +55,13 @@ at one. `reference` preserves the original reference and `pointer` identifies
 the logical path in the bundled document. Diagnostics are kept out of the
 document itself.
 
+For a missing target, `issue.suggestion` can contain a replacement reference
+and a `Hint` describing a Latin/Cyrillic lookalike, a case mismatch, or a
+single typo. The matcher only suggests a unique sibling in the same object.
+For missing files, callers with an archive listing can use `suggest_file`
+to check names in the same directory while preserving the original fragment.
+Suggestions never change the input, the bundled output or the error status.
+
 Checks cover version and info fields, channel structure, AMQP binding type,
 v2 operation IDs and v3 operation actions, channel and message links. This is
 a focused check for common bundling and rendering problems, not complete
