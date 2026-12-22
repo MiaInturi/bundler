@@ -8,7 +8,7 @@ mod validation;
 mod yaml;
 
 use diagnostics::Failure;
-pub use diagnostics::{BundleReport, Diagnostic, Reason};
+pub use diagnostics::{BundleReport, Diagnostic, Reason, Snippet};
 pub use suggestion::{Hint, Suggestion, suggest_file};
 
 use anyhow::{Result, ensure};

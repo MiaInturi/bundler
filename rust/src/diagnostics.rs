@@ -1,7 +1,8 @@
 use std::{collections::HashMap, fmt};
 
 use anyhow::Error;
-use ayaml::{ColumnEncoding, ErrorCode, LineIndex, Location};
+use ayaml::{ColumnEncoding, ErrorCode, LineIndex, Location, Position};
+use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::{Suggestion, source::Target};
@@ -50,6 +51,13 @@ pub enum Reason {
     SizeLimit,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snippet {
+    /// One-based number of the first source line in the excerpt.
+    pub start_line: usize,
+    pub lines: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub reason: Reason,
@@ -59,6 +67,7 @@ pub struct Diagnostic {
     pub line: Option<usize>,
     pub column: Option<usize>,
     pub suggestion: Option<Suggestion>,
+    pub snippet: Option<Snippet>,
 }
 
 impl Diagnostic {
@@ -71,6 +80,7 @@ impl Diagnostic {
             line: None,
             column: None,
             suggestion: None,
+            snippet: None,
         }
     }
 
@@ -186,34 +196,83 @@ fn source_pointer(
     path.to_owned()
 }
 
+// Bound repeated excerpts from minified JSON or many issues on the same line.
+const MAX_SNIPPET_BYTES: usize = 8 * 1024;
+const MAX_REPORT_SNIPPET_BYTES: usize = 256 * 1024;
+
+fn snippet(
+    text: &str,
+    index: &LineIndex<'_>,
+    line: usize,
+    remaining: &mut usize,
+) -> Option<Snippet> {
+    let center = line.checked_sub(1)?;
+    let offset = |row| {
+        index
+            .to_offset(Position::new(row, 0), ColumnEncoding::Utf8)
+            .ok()
+    };
+    // An EOF position after a final newline is not a line of source.
+    if offset(center)? >= text.len() {
+        return None;
+    }
+    let first = center.saturating_sub(2);
+    let size = offset(center + 3)
+        .unwrap_or(text.len())
+        .checked_sub(offset(first)?)?;
+    if size > MAX_SNIPPET_BYTES || size > *remaining {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(5);
+    for row in first..(center + 3).min(index.line_count()) {
+        let start = offset(row)?;
+        if start == text.len() {
+            break;
+        }
+        let end = offset(row + 1).unwrap_or(text.len());
+        lines.push(
+            text.get(start..end)?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned(),
+        );
+    }
+    *remaining -= size;
+    Some(Snippet {
+        start_line: first + 1,
+        lines,
+    })
+}
+
 pub(crate) fn locate(
     issues: &mut [Diagnostic],
     files: &HashMap<String, Vec<u8>>,
     origins: &HashMap<String, Target>,
 ) {
-    let mut by_file: HashMap<&str, Vec<&mut Diagnostic>> = HashMap::new();
+    let mut remaining = MAX_REPORT_SNIPPET_BYTES;
+    // Keep file order deterministic if the report reaches its snippet budget.
+    let mut by_file: IndexMap<&str, Vec<&mut Diagnostic>> = IndexMap::new();
     for issue in issues {
-        if let Some((file, _)) = issue.file.as_deref().zip(issue.pointer.as_ref())
+        if (issue.line.is_some() || issue.pointer.is_some())
+            && let Some(file) = issue.file.as_deref()
             && let Some((key, _)) = files.get_key_value(file)
         {
             by_file.entry(key).or_default().push(issue);
         }
     }
-    for (file, group) in by_file {
+    for (file, mut group) in by_file {
         let Ok(text) = std::str::from_utf8(&files[file]) else {
             continue;
         };
-        let Ok(tape) = ayaml::parse_tape(text) else {
-            continue;
-        };
         let lines = LineIndex::new(text);
-        for issue in group {
-            let path = source_pointer(
-                issue.pointer.as_deref().unwrap(),
-                file,
-                origins,
-                issue.reference.is_some(),
-            );
+        let mut tape = None;
+        for issue in group.iter_mut().filter(|issue| issue.line.is_none()) {
+            let Some(pointer) = issue.pointer.as_deref() else {
+                continue;
+            };
+            let Ok(tape) = tape.get_or_insert_with(|| ayaml::parse_tape(text)) else {
+                continue;
+            };
+            let path = source_pointer(pointer, file, origins, issue.reference.is_some());
             let node = path.split('/').skip(1).try_fold(tape.root(), |node, item| {
                 if node.is_sequence() {
                     node.get_index(item.parse().ok()?)
@@ -230,6 +289,11 @@ pub(crate) fn locate(
             }
             if let Ok(position) = lines.to_position(node.span().start(), ColumnEncoding::Scalar) {
                 issue.locate(position.into());
+            }
+        }
+        for issue in group {
+            if let Some(line) = issue.line {
+                issue.snippet = snippet(text, &lines, line, &mut remaining);
             }
         }
     }
@@ -309,5 +373,39 @@ impl Reason {
             Self::DepthLimit => "Reference nesting is too deep",
             Self::SizeLimit => "The expanded document is too large",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_without_column_is_enough_but_only_for_an_existing_source_line() {
+        let files = HashMap::from([("api.yaml".into(), b"first\r\n\r\n  third\r\n".to_vec())]);
+        let mut issues = [2, 0, 4, usize::MAX].map(|line| {
+            let mut issue = Diagnostic::new(Reason::InvalidYaml);
+            issue.file = Some("api.yaml".into());
+            issue.line = Some(line);
+            issue
+        });
+        locate(&mut issues, &files, &HashMap::new());
+        let snippet = issues[0].snippet.as_ref().unwrap();
+        assert_eq!(snippet.start_line, 1);
+        assert_eq!(snippet.lines, ["first", "", "  third"]);
+        assert!(issues[0].column.is_none());
+        assert!(issues[1..].iter().all(|i| i.snippet.is_none()));
+    }
+
+    #[test]
+    fn mismatched_reference_does_not_fall_back_to_a_text_search() {
+        let files = HashMap::from([(
+            "api.yaml".into(),
+            b"first: wrong\nsecond: wanted\nthird: wanted".to_vec(),
+        )]);
+        let mut issue =
+            Diagnostic::new(Reason::MissingFile).at("api.yaml", "/first", Some("wanted"));
+        locate(std::slice::from_mut(&mut issue), &files, &HashMap::new());
+        assert!(issue.line.is_none() && issue.snippet.is_none());
     }
 }

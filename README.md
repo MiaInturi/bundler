@@ -55,6 +55,12 @@ at one. `reference` preserves the original reference and `pointer` identifies
 the logical path in the bundled document. Diagnostics are kept out of the
 document itself.
 
+When the original file and line are known, `issue.snippet` contains the
+one-based `start_line` and up to five source `lines` (two before and two
+after the issue). This also works for parser errors without a pointer.
+The excerpt preserves whitespace except for line endings. Excerpts exceeding
+8 KiB each or a combined 256 KiB of source per report are omitted.
+
 For a missing target, `issue.suggestion` can contain a replacement reference
 and a `Hint` describing a Latin/Cyrillic lookalike, a case mismatch, or a
 single typo. The matcher only suggests a unique sibling in the same object.

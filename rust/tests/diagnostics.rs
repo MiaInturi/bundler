@@ -394,3 +394,78 @@ fn file_hints_preserve_relative_paths_and_fragments() {
         .is_none()
     );
 }
+
+#[test]
+fn snippets_keep_the_original_indentation_and_blank_lines_in_nested_files() {
+    let r = report(
+        "asyncapi: 3.0.0\nchannels: {$ref: channels.yaml}",
+        &[
+            ("channels.yaml", "events: {$ref: parts/event.yaml#/channel}"),
+            (
+                "parts/event.yaml",
+                "channel:\r\n  messages:\r\n\r\n    event: {$ref: missing.yaml}\r\n  # Пример\r\n  address: events\r\n  title: Events\r\n",
+            ),
+        ],
+    );
+    let issue = &r.errors[0];
+    assert_eq!(issue.file.as_deref(), Some("parts/event.yaml"));
+    assert_eq!(issue.line, Some(4));
+    let snippet = issue.snippet.as_ref().unwrap();
+    assert_eq!(snippet.start_line, 2);
+    assert_eq!(
+        snippet.lines,
+        [
+            "  messages:",
+            "",
+            "    event: {$ref: missing.yaml}",
+            "  # Пример",
+            "  address: events"
+        ]
+    );
+}
+
+#[test]
+fn invalid_yaml_and_json_use_the_parser_line_without_a_pointer() {
+    for (file, source, reason) in [
+        (
+            "bad.yaml",
+            "a: 1\nb: ]\nc: 3\nd: 4\ne: 5",
+            Reason::InvalidYaml,
+        ),
+        ("bad.json", "{\n  \"a\": ]\n}", Reason::InvalidJson),
+    ] {
+        let r = report(
+            &format!("asyncapi: 3.0.0\nchannels: {{$ref: {file}}}"),
+            &[(file, source)],
+        );
+        let issue = &r.errors[0];
+        assert_eq!(issue.reason, reason, "{issue:?}");
+        assert_eq!(issue.file.as_deref(), Some(file));
+        assert!(issue.pointer.is_none());
+        assert_eq!(issue.line, Some(2));
+        let snippet = issue.snippet.as_ref().unwrap();
+        assert_eq!(snippet.start_line, 1);
+        assert_eq!(snippet.lines, source.lines().take(4).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn oversized_and_repeated_snippets_are_bounded_without_losing_warnings() {
+    let long = format!(
+        "asyncapi: 3.0.0\ninfo: {{title: API, version: '1'}}\nchannels: [] # {}",
+        "я".repeat(9000)
+    );
+    let r = report(&long, &[]);
+    assert_eq!(r.errors[0].line, Some(3));
+    assert!(r.errors[0].snippet.is_none());
+
+    let channels = (0..100)
+        .map(|i| (format!("event{i}"), json!(false)))
+        .collect::<serde_json::Map<_, _>>();
+    let doc = json!({"asyncapi":"3.0.0", "info":{"title":"a".repeat(4000), "version":"1"}, "channels": channels});
+    let r = report(&doc.to_string(), &[]);
+    assert_eq!(r.errors.len(), 100);
+    assert!(r.errors.iter().all(|d| d.line == Some(1)));
+    assert!(r.errors[0].snippet.is_some());
+    assert!(r.errors[99].snippet.is_none());
+}

@@ -104,13 +104,15 @@ impl<F: FnMut(&str) -> Result<Option<Vec<u8>>>> Sources<F> {
             else {
                 return Ok(None);
             };
-            let document = crate::yaml::parse(&data).map_err(|err| {
-                let failure = Failure::parse(&target.file, &err);
-                err.context(failure)
-            })?;
+            let document = crate::yaml::parse(&data);
+            // Parser errors can have a source line even without a document or pointer.
             if let Some(raw) = &mut self.raw {
                 raw.insert(target.file.clone(), data);
             }
+            let document = document.map_err(|err| {
+                let failure = Failure::parse(&target.file, &err);
+                err.context(failure)
+            })?;
             self.files.insert(target.file.clone(), document);
         }
         self.files[&target.file]
