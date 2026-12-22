@@ -1,0 +1,14 @@
+[package]
+name = "asyncapi-bundler"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ayaml = "1.4.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+indexmap = "2"
+percent-encoding = "2"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

@@ -29,3 +29,33 @@ After bundling, output is normalized for production `AsyncAPI` workflows:
 - These changes affect bundled output produced by `bundle()` and its post-processing normalization steps.
 - Upstream documentation remains the source of truth for baseline package usage and API details.
 - `x-origin` metadata is stripped from the final output unless `xOrigin: true` is explicitly set.
+
+## Rust library
+
+The [Rust crate](rust/) bundles one AsyncAPI 2 or 3 entry point. Call
+`asyncapi_bundler::bundle(root, read)` with a relative path and a reader
+returning `Result<Option<Vec<u8>>>`. The reader supplies the bytes for each
+requested path and returns `None` for missing files. The crate resolves paths
+relative to the referring file and performs no filesystem or network I/O.
+
+For AsyncAPI 3, an external operation message reference is linked to a local
+message when the operation's channel contains exactly one matching entry.
+The Rust API does not expose the JavaScript multi-root merge or `xOrigin` options.
+
+Use `asyncapi_bundler::bundle_with_diagnostics(root, read)` to also receive a
+`BundleReport`. Its `result` has the same schema or failure as `bundle`.
+A successful result can include non-blocking issues in `errors`. A failed
+build reports the first fatal problem. Match on `issue.reason` for translation,
+use `issue.reason.code()` for the stable code and `issue.reason.message()` for
+English text.
+
+The optional `file` is the input file containing the problem. A missing target
+points back to the file containing the reference. `line` and `column` start
+at one. `reference` preserves the original reference and `pointer` identifies
+the logical path in the bundled document. Diagnostics are kept out of the
+document itself.
+
+Checks cover version and info fields, channel structure, AMQP binding type,
+v2 operation IDs and v3 operation actions, channel and message links. This is
+a focused check for common bundling and rendering problems, not complete
+AsyncAPI validation. Run `cargo test --locked` from `rust/`.
